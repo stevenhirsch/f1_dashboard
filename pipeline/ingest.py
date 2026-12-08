@@ -78,6 +78,13 @@ def _query_in(client: Client, table: str, select: str, column: str, values: list
     return client.table(table).select(select).in_(column, values).execute().data or []
 
 
+def _order_by(query, columns: list[str]):
+    """Apply ascending ORDER BY for each column, in order."""
+    for col in columns:
+        query = query.order(col)
+    return query
+
+
 def _query_in_all(client: Client, table: str, select: str, column: str, values: list) -> list[dict]:
     """Like _query_in but paginates to retrieve all rows, bypassing Supabase's default row limit.
 
@@ -86,13 +93,17 @@ def _query_in_all(client: Client, table: str, select: str, column: str, values: 
     if not values:
         return []
     PAGE = 1000
+    # Pages must come from one fixed ordering, or Postgres may return rows in a
+    # different order per request and pages silently skip/duplicate rows.
+    # Ordering by every selected column is deterministic: rows that tie on all
+    # of them are identical, so it doesn't matter which copy lands where.
+    order_cols = [c.strip() for c in select.split(',') if c.strip() and c.strip() != '*']
     all_rows: list[dict] = []
     start = 0
     while True:
+        query = _order_by(client.table(table).select(select).in_(column, values), order_cols)
         chunk = (
-            client.table(table)
-            .select(select)
-            .in_(column, values)
+            query
             .range(start, start + PAGE - 1)
             .execute()
             .data or []
@@ -133,6 +144,9 @@ CIRCUIT_LENGTHS_KM: dict[str, float] = {
     'Las Vegas':         6.201,  # Las Vegas
     'Lusail':            5.419,  # Qatar
     'Yas Marina':        5.281,  # Abu Dhabi
+    'Yas Marina Circuit': 5.281, # Abu Dhabi (OpenF1 short name from 2026)
+    'Madring':           5.416,  # Spain (Madrid, from 2026; 57 laps)
+    'Kuala Lumpur':      5.543,  # Sepang — 2026 Bahrain GP relocated to Malaysia
 }
 
 # ---------------------------------------------------------------------------
@@ -558,7 +572,10 @@ def _apply_official_qualifying_times(
     matches, the lap number is ``None``.
 
     Phases with no official time keep the lap-derived best only when the driver
-    has no session_result row at all (e.g. results not yet published).
+    has no session_result row at all (e.g. results not yet published), or when
+    the driver has an official time in a *later* phase — progressing to Q2/Q3
+    requires a Q1/Q2 time, so a null there is a data gap rather than a deleted
+    lap (e.g. LAW at Mexico 2026: duration ``[None, 77.207, 77.029]``).
     """
     if not session_results:
         return best_per_phase
@@ -601,6 +618,12 @@ def _apply_official_qualifying_times(
             except (TypeError, ValueError):
                 continue
             official[phase] = (t, _match_lap(dn, phase, t))
+        derived = best_per_phase.get(dn, {})
+        phases = ("Q1", "Q2", "Q3")
+        for i, phase in enumerate(phases):
+            reached_later = any(p in official for p in phases[i + 1:])
+            if phase not in official and reached_later and phase in derived:
+                official[phase] = derived[phase]
         out[dn] = official
     return out
 
@@ -948,10 +971,22 @@ def _compute_laps_led_by_sk(
     lap's start time by linear interpolation from neighbouring known laps and
     look up who held P1 in the position table at that moment.
     """
+    # Race distance per session = most laps completed by any classified finisher.
+    total_laps_by_sk: dict[int, int] = defaultdict(int)
+    for rr in race_results:
+        sk = rr['session_key']
+        n = rr.get('number_of_laps') or 0
+        total_laps_by_sk[sk] = max(total_laps_by_sk[sk], n)
+
     # --- Primary: date_start-based attribution ---
+    # OpenF1 sometimes emits a phantom lap past the chequered flag (e.g. a
+    # lap_number 45 row in a 44-lap race); never credit it as a lap led.
     _lap_starts: dict[tuple[int, int], list[tuple]] = defaultdict(list)
     for lap in laps_raw:
         ds = lap.get('date_start')
+        total = total_laps_by_sk.get(lap['session_key'])
+        if total and lap['lap_number'] > total:
+            continue
         if ds is not None:
             _lap_starts[(lap['session_key'], lap['lap_number'])].append(
                 (ds, lap['driver_number'])
@@ -964,11 +999,6 @@ def _compute_laps_led_by_sk(
             laps_led[sk][entries[0][1]] += 1
 
     # --- Find which laps have no date_start at all ---
-    total_laps_by_sk: dict[int, int] = defaultdict(int)
-    for rr in race_results:
-        sk = rr['session_key']
-        n = rr.get('number_of_laps') or 0
-        total_laps_by_sk[sk] = max(total_laps_by_sk[sk], n)
 
     missing: list[tuple[int, int]] = []
     for sk, total in total_laps_by_sk.items():
@@ -1107,31 +1137,31 @@ def ingest_season_driver_stats(client: Client, year: int) -> None:
             qual_sk_by_meeting[mk].append(s['session_key'])
 
     # 3. Batch-read all needed tables.
-    race_results = _query_in(client, 'race_results',
+    race_results = _query_in_all(client, 'race_results',
         'session_key,driver_number,position,number_of_laps,dnf,dns,dsq,fastest_lap_flag,points',
         'session_key', race_sk)
     laps_raw = _query_in_all(client, 'laps',
         'session_key,driver_number,lap_number,date_start',
         'session_key', race_sk)
-    champ_drv = _query_in(client, 'championship_drivers',
+    champ_drv = _query_in_all(client, 'championship_drivers',
         'session_key,driver_number,points_current',
         'session_key', race_sk)
-    overtakes = _query_in(client, 'overtakes',
+    overtakes = _query_in_all(client, 'overtakes',
         'session_key,driver_number_overtaking,driver_number_overtaken',
         'session_key', race_sk)
-    pit_stops = _query_in(client, 'pit_stops',
+    pit_stops = _query_in_all(client, 'pit_stops',
         'session_key,driver_number',
         'session_key', race_sk)
-    starting_grid = _query_in(client, 'starting_grid',
+    starting_grid = _query_in_all(client, 'starting_grid',
         'session_key,driver_number,position',
         'session_key', qual_sk)
-    qual_results = _query_in(client, 'qualifying_results',
+    qual_results = _query_in_all(client, 'qualifying_results',
         'session_key,driver_number,best_lap_time',
         'session_key', qual_sk)
-    drivers_raw = _query_in(client, 'drivers',
+    drivers_raw = _query_in_all(client, 'drivers',
         'session_key,driver_number,team_name',
         'session_key', all_sk)
-    champ_teams = _query_in(client, 'championship_teams',
+    champ_teams = _query_in_all(client, 'championship_teams',
         'session_key,team_name,points_current',
         'session_key', race_sk)
     position_rows = _query_in_all(client, 'position',
@@ -1214,6 +1244,9 @@ def ingest_season_driver_stats(client: Client, year: int) -> None:
             'sprint_entries': 0, 'sprint_wins': 0, 'sprint_podiums': 0, 'sprint_poles': 0,
             'sprint_dnf_count': 0, 'sprint_dns_count': 0, 'sprint_dsq_count': 0,
             'sprint_points': 0.0,
+            # Points earned per team (drivers can switch teams mid-season).
+            'points_by_team': defaultdict(float),
+            'last_team': None,
         }
 
     state: dict[int, dict] = {dn: _new_state() for dn in all_dns}
@@ -1240,6 +1273,10 @@ def ingest_season_driver_stats(client: Client, year: int) -> None:
                 else:
                     c['race_entries'] += 1
                     c['race_points'] += pts_earned
+                session_team = team_by_sk_dn.get((sk, dn))
+                if session_team:
+                    c['points_by_team'][session_team] += pts_earned
+                    c['last_team'] = session_team
                 if rr.get('dns'):
                     c['dns_count'] += 1
                     c['sprint_dns_count' if is_sprint else 'race_dns_count'] += 1
@@ -1249,7 +1286,9 @@ def ingest_season_driver_stats(client: Client, year: int) -> None:
                 elif rr.get('dnf'):
                     c['dnf_count'] += 1
                     c['sprint_dnf_count' if is_sprint else 'race_dnf_count'] += 1
-                else:
+                elif rr.get('position') is not None:
+                    # Running at the flag but no position = Not Classified
+                    # (too far behind); OpenF1 sets no dnf flag for these.
                     c['races_classified'] += 1
                 laps_in_session = rr.get('number_of_laps') or 0
                 c['laps_completed'] += laps_in_session
@@ -1326,12 +1365,16 @@ def ingest_season_driver_stats(client: Client, year: int) -> None:
                     team = team_by_sk_dn.get((sk, dn))
                     if team:
                         break
+            if team is None:  # not entered this round (stand-in, dropped driver)
+                team = c['last_team']
 
+            # Share of the current team's points that this driver scored *for that
+            # team* — a mid-season transfer's earlier points belong to the old team.
             pct_team: float | None = None
             if team and pts is not None:
                 team_total = team_pts_at_round.get(team)
                 if team_total and team_total > 0:
-                    pct_team = round((pts / team_total) * 100.0, 4)
+                    pct_team = round((c['points_by_team'][team] / team_total) * 100.0, 4)
 
             gaps = c['qual_gaps']
             qual_gap_mean = sum(gaps) / len(gaps) if gaps else None
@@ -1435,22 +1478,22 @@ def ingest_season_constructor_stats(client: Client, year: int) -> None:
             qual_sk_by_meeting[mk].append(s['session_key'])
 
     # 3. Batch-read tables.
-    race_results = _query_in(client, 'race_results',
+    race_results = _query_in_all(client, 'race_results',
         'session_key,driver_number,position,number_of_laps,dnf,dns,dsq,fastest_lap_flag,points',
         'session_key', race_sk)
     laps_raw = _query_in_all(client, 'laps',
         'session_key,driver_number,lap_number,date_start',
         'session_key', race_sk)
-    champ_teams = _query_in(client, 'championship_teams',
+    champ_teams = _query_in_all(client, 'championship_teams',
         'session_key,team_name,points_current',
         'session_key', race_sk)
-    pit_stops = _query_in(client, 'pit_stops',
+    pit_stops = _query_in_all(client, 'pit_stops',
         'session_key,driver_number',
         'session_key', race_sk)
-    starting_grid = _query_in(client, 'starting_grid',
+    starting_grid = _query_in_all(client, 'starting_grid',
         'session_key,driver_number,position',
         'session_key', qual_sk)
-    drivers_raw = _query_in(client, 'drivers',
+    drivers_raw = _query_in_all(client, 'drivers',
         'session_key,driver_number,team_name',
         'session_key', all_sk)
     position_rows = _query_in_all(client, 'position',
@@ -1643,6 +1686,233 @@ def ingest_season_constructor_stats(client: Client, year: int) -> None:
             })
 
     _upsert(client, 'season_constructor_stats', rows)
+
+
+TEAMMATE_COMPARISON_COLUMNS = (
+    'session_key', 'driver_a', 'driver_b', 'year', 'meeting_key', 'session_name',
+    'session_date', 'team_name', 'a_status', 'b_status', 'a_position', 'b_position',
+    'ahead_driver', 'a_grid', 'b_grid', 'a_laps', 'b_laps', 'quali_phase',
+    'a_quali_time_s', 'b_quali_time_s', 'quali_gap_s', 'quali_gap_pct', 'pace_laps',
+    'a_pace_median_s', 'b_pace_median_s', 'pace_gap_median_s',
+)
+
+# Green-flag filter for paired race pace: a lap slower than this multiple of the
+# session's median racing lap is treated as SC/VSC/incident and dropped.
+_PACE_LAP_CUTOFF = 1.07
+
+
+def _quali_status(qr: dict | None) -> str:
+    if qr is None:
+        return 'dns'
+    if qr.get('dsq'):
+        return 'dsq'
+    # position=null with dsq=false = excluded / not classified (see OpenF1 notes)
+    return 'classified' if qr.get('position') is not None else 'nc'
+
+
+def _race_status(rr: dict | None) -> str:
+    if rr is None:
+        return 'dns'
+    if rr.get('dns'):
+        return 'dns'
+    if rr.get('dsq'):
+        return 'dsq'
+    if rr.get('dnf'):
+        return 'dnf'
+    # Running at the flag without a position = Not Classified (too far behind)
+    return 'classified' if rr.get('position') is not None else 'nc'
+
+
+def _common_quali_phase(a: dict | None, b: dict | None) -> tuple[int | None, float | None, float | None]:
+    """Latest phase (3, 2, 1) in which both teammates set a time, with both times.
+
+    Comparing within one phase keeps track evolution and run plans comparable.
+    """
+    if not a or not b:
+        return None, None, None
+    for phase in (3, 2, 1):
+        ta, tb = a.get(f'q{phase}_time'), b.get(f'q{phase}_time')
+        if ta is not None and tb is not None:
+            return phase, float(ta), float(tb)
+    return None, None, None
+
+
+def _paired_race_pace(
+    laps_a: dict[int, float], laps_b: dict[int, float],
+    excluded_a: set[int], excluded_b: set[int], cutoff: float | None,
+) -> tuple[int, float | None, float | None, float | None]:
+    """Paired green-flag lap comparison on laps both drivers completed.
+
+    Returns (n_laps, median_a, median_b, median of per-lap (a - b)).
+    Pairing by lap number means both drivers faced the same fuel load and
+    track state on every compared lap.
+    """
+    common = [
+        ln for ln in sorted(set(laps_a) & set(laps_b))
+        if ln > 1
+        and ln not in excluded_a and ln not in excluded_b
+        and (cutoff is None or (laps_a[ln] <= cutoff and laps_b[ln] <= cutoff))
+    ]
+    if not common:
+        return 0, None, None, None
+    return (
+        len(common),
+        round(statistics.median(laps_a[ln] for ln in common), 4),
+        round(statistics.median(laps_b[ln] for ln in common), 4),
+        round(statistics.median(laps_a[ln] - laps_b[ln] for ln in common), 4),
+    )
+
+
+def ingest_teammate_comparisons(client: Client, year: int) -> None:
+    """Build `teammate_comparisons`: one row per teammate pair per session.
+
+    Raw material for a future driver-rating model. Teammates share a car, so
+    each pair-session is a car-controlled comparison. Teammates are resolved
+    per session from `drivers`, so mid-season swaps and stand-ins pair correctly.
+    The pair is stored once with driver_a < driver_b; signed gaps are a − b
+    (negative = driver_a faster). No modelling or aggregation happens here.
+    """
+    races = client.table('races').select('meeting_key,date_start').eq('year', year).execute().data or []
+    if not races:
+        return
+    meeting_keys = [r['meeting_key'] for r in races]
+    sessions = _query_in_all(client, 'sessions',
+        'session_key,meeting_key,session_name,session_type,date_start',
+        'meeting_key', meeting_keys)
+    quali_names = {'qualifying', 'sprint qualifying', 'sprint shootout'}
+    race_names = {'race', 'sprint'}
+    sessions = [s for s in sessions
+                if (s.get('session_name') or '').lower() in quali_names | race_names]
+    if not sessions:
+        return
+    all_sk = [s['session_key'] for s in sessions]
+    race_sk = [s['session_key'] for s in sessions if s['session_name'].lower() in race_names]
+    quali_sk = [s['session_key'] for s in sessions if s['session_name'].lower() in quali_names]
+
+    drivers = _query_in_all(client, 'drivers', 'session_key,driver_number,team_name',
+                            'session_key', all_sk)
+    qual_results = _query_in_all(client, 'qualifying_results',
+        'session_key,driver_number,position,dsq,q1_time,q2_time,q3_time',
+        'session_key', quali_sk)
+    race_results = _query_in_all(client, 'race_results',
+        'session_key,driver_number,position,dnf,dns,dsq,number_of_laps',
+        'session_key', race_sk)
+    grid = _query_in_all(client, 'starting_grid', 'session_key,driver_number,position',
+                         'session_key', quali_sk)
+    laps = _query_in_all(client, 'laps',
+        'session_key,driver_number,lap_number,lap_duration,is_pit_out_lap',
+        'session_key', race_sk)
+    pit_stops = _query_in_all(client, 'pit_stops', 'session_key,driver_number,lap_number',
+                              'session_key', race_sk)
+
+    qr_by = {(r['session_key'], r['driver_number']): r for r in qual_results}
+    rr_by = {(r['session_key'], r['driver_number']): r for r in race_results}
+    grid_by = {(g['session_key'], g['driver_number']): g.get('position') for g in grid}
+
+    lap_times: dict[tuple[int, int], dict[int, float]] = defaultdict(dict)
+    excluded: dict[tuple[int, int], set[int]] = defaultdict(set)
+    session_lap_times: dict[int, list[float]] = defaultdict(list)
+    for lap in laps:
+        key = (lap['session_key'], lap['driver_number'])
+        if lap.get('is_pit_out_lap'):
+            excluded[key].add(lap['lap_number'])
+        if lap.get('lap_duration'):
+            lap_times[key][lap['lap_number']] = float(lap['lap_duration'])
+    for ps in pit_stops:
+        if ps.get('lap_number') is not None:
+            # in-lap and the following out-lap
+            excluded[(ps['session_key'], ps['driver_number'])].update(
+                {ps['lap_number'], ps['lap_number'] + 1})
+    for (sk, dn), times in lap_times.items():
+        session_lap_times[sk].extend(
+            t for ln, t in times.items() if ln > 1 and ln not in excluded[(sk, dn)])
+    pace_cutoff = {sk: statistics.median(v) * _PACE_LAP_CUTOFF
+                   for sk, v in session_lap_times.items() if v}
+
+    # The grid for a race/sprint comes from the same meeting's (sprint) qualifying.
+    grid_session: dict[int, int] = {}
+    by_meeting: dict[int, list[dict]] = defaultdict(list)
+    for s in sessions:
+        by_meeting[s['meeting_key']].append(s)
+    for ss in by_meeting.values():
+        names = {s['session_name'].lower(): s['session_key'] for s in ss}
+        if 'race' in names and 'qualifying' in names:
+            grid_session[names['race']] = names['qualifying']
+        sq = names.get('sprint qualifying') or names.get('sprint shootout')
+        if 'sprint' in names and sq:
+            grid_session[names['sprint']] = sq
+
+    team_members: dict[tuple[int, str], list[int]] = defaultdict(list)
+    for d in drivers:
+        if d.get('team_name'):
+            team_members[(d['session_key'], d['team_name'])].append(d['driver_number'])
+
+    session_by_key = {s['session_key']: s for s in sessions}
+    rows: list[dict] = []
+    for (sk, team), members in team_members.items():
+        s = session_by_key[sk]
+        is_race = s['session_name'].lower() in race_names
+        members = sorted(set(members))
+        for i, a in enumerate(members):
+            for b in members[i + 1:]:
+                row = {
+                    'session_key':  sk,
+                    'driver_a':     a,
+                    'driver_b':     b,
+                    'year':         year,
+                    'meeting_key':  s['meeting_key'],
+                    'session_name': s['session_name'],
+                    'session_date': s.get('date_start'),
+                    'team_name':    team,
+                }
+                if is_race:
+                    ra, rb = rr_by.get((sk, a)), rr_by.get((sk, b))
+                    if ra is None and rb is None:
+                        continue  # no classification ingested for this session
+                    sa, sb = _race_status(ra), _race_status(rb)
+                    pa = ra.get('position') if ra else None
+                    pb = rb.get('position') if rb else None
+                    gsk = grid_session.get(sk)
+                    n, ma, mb, gap = _paired_race_pace(
+                        lap_times.get((sk, a), {}), lap_times.get((sk, b), {}),
+                        excluded[(sk, a)], excluded[(sk, b)], pace_cutoff.get(sk))
+                    row.update({
+                        'a_status': sa, 'b_status': sb,
+                        'a_position': pa, 'b_position': pb,
+                        'a_grid': grid_by.get((gsk, a)) if gsk else None,
+                        'b_grid': grid_by.get((gsk, b)) if gsk else None,
+                        'a_laps': ra.get('number_of_laps') if ra else None,
+                        'b_laps': rb.get('number_of_laps') if rb else None,
+                        'pace_laps': n,
+                        'a_pace_median_s': ma, 'b_pace_median_s': mb,
+                        'pace_gap_median_s': gap,
+                    })
+                else:
+                    qa, qb = qr_by.get((sk, a)), qr_by.get((sk, b))
+                    if qa is None and qb is None:
+                        continue
+                    sa, sb = _quali_status(qa), _quali_status(qb)
+                    pa = qa.get('position') if qa else None
+                    pb = qb.get('position') if qb else None
+                    phase, ta, tb = _common_quali_phase(qa, qb)
+                    row.update({
+                        'a_status': sa, 'b_status': sb,
+                        'a_position': pa, 'b_position': pb,
+                        'quali_phase': phase,
+                        'a_quali_time_s': ta, 'b_quali_time_s': tb,
+                        'quali_gap_s': round(ta - tb, 4) if phase else None,
+                        'quali_gap_pct': round((ta - tb) / tb * 100, 4) if phase else None,
+                    })
+                # Head-to-head result only when both were classified.
+                if sa == 'classified' and sb == 'classified':
+                    row['ahead_driver'] = a if pa < pb else b
+                rows.append(row)
+
+    # PostgREST bulk upserts need identical keys on every row.
+    rows = [{col: r.get(col) for col in TEAMMATE_COMPARISON_COLUMNS} for r in rows]
+    # Rebuild the year so pairs from re-ingested or corrected sessions don't linger.
+    client.table('teammate_comparisons').delete().eq('year', year).execute()
+    _upsert(client, 'teammate_comparisons', rows)
 
 
 # ---------------------------------------------------------------------------
@@ -2844,13 +3114,10 @@ def ingest_stint_metrics(
         return None
 
     # --- read clean_air / neutralized flags from Supabase --------------------
-    resp = (
-        client.table('lap_metrics')
-        .select('driver_number,lap_number,is_estimated_clean_air,is_neutralized')
-        .eq('session_key', session_key)
-        .execute()
-    )
-    lm_data = resp.data or []
+    # Paginated: a race has ~1200 lap_metrics rows, over PostgREST's 1000-row cap.
+    lm_data = _query_in_all(client, 'lap_metrics',
+        'driver_number,lap_number,is_estimated_clean_air,is_neutralized',
+        'session_key', [session_key])
 
     # --- group into (driver, stint) buckets ----------------------------------
     stint_laps: dict[tuple[int, int], list[dict]] = defaultdict(list)
@@ -3065,6 +3332,7 @@ def process_meeting(client: Client, meeting_key: int, recompute: bool = False) -
         print(f"  computing season stats for {year} …")
         ingest_season_driver_stats(client, year)
         ingest_season_constructor_stats(client, year)
+        ingest_teammate_comparisons(client, year)
 
     print(f"\n✓ Meeting {meeting_key} complete")
 
@@ -3121,6 +3389,7 @@ def main() -> None:
         print(f"Recomputing season stats for {year}...")
         ingest_season_driver_stats(client, year)
         ingest_season_constructor_stats(client, year)
+        ingest_teammate_comparisons(client, year)
         print(f"✓ Season stats for {year} complete")
     elif args.backfill_circuit_lengths:
         backfill_circuit_lengths(client)

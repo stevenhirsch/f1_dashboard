@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 /**
  * Fetches all race data for a single driver in a session.
@@ -41,12 +42,13 @@ export function useDriverRaceData(sessionKey, driverNumber) {
         .select('*')
         .eq('session_key', sessionKey)
         .eq('driver_number', driverNumber),
-      supabase
+      // ~1200 rows per driver per race — paginate past the 1000-row cap
+      fetchAll(() => supabase
         .from('intervals')
         .select('date,gap_to_leader,interval,laps_down')
         .eq('session_key', sessionKey)
         .eq('driver_number', driverNumber)
-        .order('date'),
+        .order('date')),
       supabase
         .from('overtakes')
         .select('*')

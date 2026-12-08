@@ -2,6 +2,7 @@ import Plot from '../components/ResponsivePlot'
 import { useStints } from '../hooks/useStints'
 import { useRaceControl } from '../hooks/useRaceControl'
 import { COMPOUND_COLOURS, COMPOUND_ORDER, compoundColour } from '../utils/compounds'
+import { NEUTRALISATION_STYLES } from '../utils/raceControl'
 
 function capitalize(s) {
   return s ? s[0] + s.slice(1).toLowerCase() : s
@@ -63,15 +64,18 @@ export default function TyreStrategyPlot({ sessionKey, isMobile }) {
           type: 'bar', orientation: 'h',
           name: 'Unknown',
           legendgroup: gapKey,
-          marker: { color: '#444444', pattern: { shape: '/', fgcolor: 'rgba(255,255,255,0.3)', size: 8 } },
+          marker: { color: COMPOUND_COLOURS.UNKNOWN, line: { color: 'rgba(0,0,0,0.15)', width: 0.5 } },
           x: [], y: [], base: [], customdata: [],
-          hovertemplate: '<b>%{y}</b><br>Unknown compound<br>Laps %{customdata[0]}–%{customdata[1]}<extra></extra>',
+          hovertemplate:
+            '<b>%{y}</b><br>%{customdata[0]}<br>' +
+            'Age at start: %{customdata[1]}<br>' +
+            'Laps %{customdata[2]}–%{customdata[3]}<extra></extra>',
         }
       }
       traceMap[gapKey].y.push(driver.name_acronym)
       traceMap[gapKey].x.push(firstLapStart - 1)
       traceMap[gapKey].base.push(0)
-      traceMap[gapKey].customdata.push([1, firstLapStart - 1])
+      traceMap[gapKey].customdata.push(['Unknown compound', '?', 1, firstLapStart - 1])
     }
 
     for (let i = 0; i < stints.length; i++) {
@@ -86,29 +90,33 @@ export default function TyreStrategyPlot({ sessionKey, isMobile }) {
         ?? (maxKnownLap > 0 ? maxKnownLap : null)
       if (lapEnd == null || lapEnd < lapStart) continue
 
-      const key = `${compound}_${isFresh ? 'fresh' : 'used'}`
+      const key = compound === 'UNKNOWN' ? 'UNKNOWN_fresh' : `${compound}_${isFresh ? 'fresh' : 'used'}`
       if (!traceMap[key]) {
         const colour = compoundColour(compound)
         traceMap[key] = {
           type: 'bar',
           orientation: 'h',
-          name: `${compound === 'UNKNOWN' ? '?' : capitalize(compound)} (${isFresh ? 'Fresh' : 'Used'})`,
+          name: compound === 'UNKNOWN' ? 'Unknown' : `${capitalize(compound)} (${isFresh ? 'Fresh' : 'Used'})`,
           legendgroup: key,
-          marker: makeMarker(colour, isFresh),
+          marker: makeMarker(colour, isFresh || compound === 'UNKNOWN'),
           x: [],
           y: [],
           base: [],
           customdata: [],
           hovertemplate:
             '<b>%{y}</b><br>%{customdata[0]}<br>' +
-            'Age at start: %{customdata[1]} laps<br>' +
+            'Age at start: %{customdata[1]}<br>' +
             'Laps %{customdata[2]}–%{customdata[3]}<extra></extra>',
         }
       }
       traceMap[key].y.push(driver.name_acronym)
       traceMap[key].x.push(lapEnd - lapStart + 1)
       traceMap[key].base.push(lapStart - 1)
-      traceMap[key].customdata.push([compound, stint.tyre_age_at_start ?? 0, lapStart, lapEnd])
+      traceMap[key].customdata.push([
+        compound === 'UNKNOWN' ? 'Unknown compound' : compound,
+        compound === 'UNKNOWN' ? '?' : `${stint.tyre_age_at_start ?? 0} laps`,
+        lapStart, lapEnd,
+      ])
     }
   }
 
@@ -128,7 +136,7 @@ export default function TyreStrategyPlot({ sessionKey, isMobile }) {
 
   for (const p of safetyCarPeriods) {
     if (p.lapStart == null || p.lapEnd == null) continue
-    const isSC = p.type === 'SC'
+    const style = NEUTRALISATION_STYLES[p.type] ?? NEUTRALISATION_STYLES.VSC
     shapes.push({
       type: 'rect',
       xref: 'x',
@@ -137,17 +145,17 @@ export default function TyreStrategyPlot({ sessionKey, isMobile }) {
       x1: p.lapEnd,
       y0: 0,
       y1: 1,
-      fillcolor: isSC ? 'rgba(255,200,0,0.30)' : 'rgba(180,180,180,0.30)',
-      line: { color: isSC ? 'rgba(200,150,0,0.6)' : 'rgba(120,120,120,0.6)', width: 1 },
+      fillcolor: style.fill,
+      line: { color: style.line, width: 1 },
     })
     annotations.push({
-      x: (p.lapStart + p.lapEnd) / 2 - 1,
+      x: (p.lapStart + p.lapEnd) / 2 - 0.5,
       y: 1.01,
       xref: 'x',
       yref: 'paper',
-      text: p.type,
+      text: style.label,
       showarrow: false,
-      font: { size: 9, color: isSC ? '#997700' : '#777' },
+      font: { size: 9, color: style.text },
       xanchor: 'center',
       yanchor: 'bottom',
     })

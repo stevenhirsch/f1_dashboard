@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 import { sortQualifyingResults } from '../utils/qualifying'
 
 export function useQualifyingData(sessionKey) {
@@ -19,10 +20,12 @@ export function useQualifyingData(sessionKey) {
         .select('*')
         .eq('session_key', sessionKey)
         .order('best_lap_time', { ascending: true, nullsFirst: false }),
-      supabase
+      fetchAll(() => supabase
         .from('laps')
         .select('driver_number,lap_number,lap_duration,duration_sector_1,duration_sector_2,duration_sector_3,date_start,st_speed')
-        .eq('session_key', sessionKey),
+        .eq('session_key', sessionKey)
+        .order('driver_number')
+        .order('lap_number')),
       supabase
         .from('race_control')
         .select('date,qualifying_phase')

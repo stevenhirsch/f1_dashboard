@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 export function useIntervals(sessionKey) {
   const [data, setData] = useState(null)
@@ -10,11 +11,13 @@ export function useIntervals(sessionKey) {
     setLoading(true)
 
     Promise.all([
-      supabase
+      // ~25k rows per race: paginate past the 1000-row cap, several pages at a time
+      fetchAll(() => supabase
         .from('intervals')
         .select('driver_number, date, gap_to_leader, laps_down')
         .eq('session_key', sessionKey)
-        .order('date'),
+        .order('date')
+        .order('driver_number'), { concurrency: 6 }),
       supabase
         .from('race_results')
         .select('driver_number, position')

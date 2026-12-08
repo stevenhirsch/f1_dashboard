@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 function fmtTime(s) {
   if (s == null) return '—'
@@ -81,33 +82,43 @@ async function buildContext(year) {
     { data: sectorBests },
     { data: lapSpeedRaw },
   ] = await Promise.all([
-    supabase
+    // Multi-session reads are paginated — PostgREST caps responses at 1000 rows.
+    fetchAll(() => supabase
       .from('drivers')
       .select('session_key, driver_number, full_name, name_acronym, team_name')
-      .in('session_key', allSk),
+      .in('session_key', allSk)
+      .order('session_key')
+      .order('driver_number')),
     supabase.from('season_driver_stats').select('*').eq('year', year),
     supabase.from('season_constructor_stats').select('*').eq('year', year),
     raceSk.length
-      ? supabase
+      ? fetchAll(() => supabase
           .from('race_results')
           .select('session_key, driver_number, position, points, gap_to_leader, duration, pit_count, dnf, dns, dsq, fastest_lap_flag, mean_peak_decel_g_abs_clean, mean_peak_accel_g_clean, number_of_laps')
           .in('session_key', raceSk)
           .order('position')
+          .order('session_key')
+          .order('driver_number'))
       : Promise.resolve({ data: [] }),
     qualSk.length
-      ? supabase
+      ? fetchAll(() => supabase
           .from('qualifying_results')
-          .select('session_key, driver_number, position, best_lap_time, q1_time, q2_time, q3_time')
+          .select('session_key, driver_number, position, dsq, best_lap_time, q1_time, q2_time, q3_time')
           .in('session_key', qualSk)
           .order('position')
+          .order('session_key')
+          .order('driver_number'))
       : Promise.resolve({ data: [] }),
-    supabase.from('session_sector_bests').select('*').in('session_key', allSk),
+    fetchAll(() => supabase.from('session_sector_bests').select('*').in('session_key', allSk).order('session_key')),
     raceSk.length
-      ? supabase
+      ? fetchAll(() => supabase
           .from('lap_metrics')
-          .select('session_key, driver_number, max_speed_kph_lap')
+          .select('session_key, driver_number, lap_number, max_speed_kph_lap')
           .in('session_key', raceSk)
           .not('max_speed_kph_lap', 'is', null)
+          .order('session_key')
+          .order('driver_number')
+          .order('lap_number'))
       : Promise.resolve({ data: [] }),
   ])
 
@@ -115,10 +126,11 @@ async function buildContext(year) {
   const driverMeta = {}
   for (const d of (driversRaw ?? [])) {
     if (!driverMeta[d.driver_number] || d.session_key > driverMeta[d.driver_number]._sk) {
+      const prev = driverMeta[d.driver_number] ?? {}
       driverMeta[d.driver_number] = {
-        acronym: d.name_acronym,
-        full_name: d.full_name,
-        team: d.team_name,
+        acronym: d.name_acronym ?? prev.acronym,
+        full_name: d.full_name ?? prev.full_name,
+        team: d.team_name ?? prev.team, // OpenF1 sometimes omits team for stand-ins
         _sk: d.session_key,
       }
     }
@@ -286,7 +298,9 @@ function buildPrompt(year, d) {
         const q1  = qr.q1_time ? fmtTime(qr.q1_time) : '—'
         const q2  = qr.q2_time ? fmtTime(qr.q2_time) : '—'
         const q3  = qr.q3_time ? fmtTime(qr.q3_time) : '—'
-        L.push(`  ${qr.position}. ${acr} (${m.team ?? '?'}) — Q1: ${q1} | Q2: ${q2} | Q3: ${q3}`)
+        // No position once a classification exists = excluded (OpenF1 doesn't always set dsq)
+        const pos = qr.dsq ? 'DSQ' : qr.position ?? 'NC (excluded)'
+        L.push(`  ${pos}. ${acr} (${m.team ?? '?'}) — Q1: ${q1} | Q2: ${q2} | Q3: ${q3}`)
       }
       L.push('')
     }

@@ -7,7 +7,15 @@ from unittest.mock import MagicMock, call, patch
 import httpx
 
 import ingest
+
+# _query_in_all adds a deterministic ORDER BY via _order_by. The table mocks in this
+# file model the bare .select().in_().range() chain, so make ordering a no-op here;
+# TestQueryInAllOrdering checks the real behaviour.
+_REAL_ORDER_BY = ingest._order_by
+patch('ingest._order_by', side_effect=lambda query, columns: query).start()
 from ingest import (
+    ingest_teammate_comparisons,
+    TEAMMATE_COMPARISON_COLUMNS,
     _assign_qualifying_phases,
     _brake_zone_stats,
     _build_neutralized_periods,
@@ -1125,6 +1133,45 @@ class TestIngestQualifyingResults(unittest.TestCase):
         self.assertIsNone(row["q3_time"])
         self.assertIsNone(row["q1_compound"])
         self.assertEqual(best[44]["Q2"], (88.9, None))
+
+    def test_missing_earlier_phase_time_backfilled_from_laps(self):
+        # Mexico 2026 LAW: official duration [None, 77.207, 77.029] — reaching
+        # Q2 implies a Q1 time, so the null is a data gap; use the lap best.
+        client = _mock_client()
+        laps = [
+            self._lap(30, 5, 78.107, "2024-03-01T09:10:00"),
+            self._lap(30, 8, 78.097, "2024-03-01T09:15:00"),
+            self._lap(30, 14, 77.207, "2024-03-01T09:40:00"),
+            self._lap(30, 20, 77.029, "2024-03-01T10:10:00"),
+        ]
+        rc = [
+            self._rc("Q1", "2024-03-01T09:00:00"),
+            self._rc("Q2", "2024-03-01T09:30:00"),
+            self._rc("Q3", "2024-03-01T10:00:00"),
+        ]
+        session_results = [{"driver_number": 30, "position": None,
+                            "duration": [None, 77.207, 77.029]}]
+
+        ingest_qualifying_results(client, 9000, laps, rc, [], session_results)
+
+        row = client.table.return_value.upsert.call_args.args[0][0]
+        self.assertAlmostEqual(row["q1_time"], 78.097)
+        self.assertAlmostEqual(row["q2_time"], 77.207)
+        self.assertAlmostEqual(row["q3_time"], 77.029)
+
+    def test_null_final_phase_not_backfilled(self):
+        # A null in the last phase reached may be a deleted lap — don't backfill.
+        client = _mock_client()
+        laps = [self._lap(44, 1, 90.0, "2024-03-01T09:10:00"),
+                self._lap(44, 2, 89.0, "2024-03-01T09:40:00")]
+        rc = [self._rc("Q1", "2024-03-01T09:00:00"), self._rc("Q2", "2024-03-01T09:30:00")]
+        session_results = [{"driver_number": 44, "position": 15,
+                            "duration": [90.0, None, None]}]
+
+        ingest_qualifying_results(client, 9000, laps, rc, [], session_results)
+
+        row = client.table.return_value.upsert.call_args.args[0][0]
+        self.assertIsNone(row["q2_time"])
 
     def test_empty_laps_list_produces_no_rows(self):
         client = _mock_client()
@@ -4267,7 +4314,8 @@ class TestIngestStintMetrics(unittest.TestCase):
         client.table('stint_metrics') (or any other name) → write mock
         """
         read_mock = MagicMock()
-        read_mock.select.return_value.eq.return_value.execute.return_value.data = \
+        # Read goes through _query_in_all: .select().in_().range().execute().data
+        read_mock.select.return_value.in_.return_value.range.return_value.execute.return_value.data = \
             lap_metrics_data or []
         write_mock = MagicMock()
         client = MagicMock()
@@ -4831,6 +4879,8 @@ class TestIngestSeasonDriverStats(unittest.TestCase):
             m = MagicMock()
             m.select.return_value.eq.return_value.execute.return_value.data = data
             m.select.return_value.in_.return_value.execute.return_value.data = data
+            # _query_in_all paginates via .range()
+            m.select.return_value.in_.return_value.range.return_value.execute.return_value.data = data
 
             def capture_upsert(rows, **kwargs):
                 if name == 'season_driver_stats':
@@ -4895,6 +4945,41 @@ class TestIngestSeasonDriverStats(unittest.TestCase):
             drivers=[self._driver(dn=44)],
         )
         self.assertEqual(rows[0]['fastest_laps'], 1)
+
+    def test_not_classified_is_not_counted_as_classified(self):
+        """Null position without dnf/dns/dsq = Not Classified (e.g. '+15 LAPS')."""
+        rows = self._run_and_capture(
+            meetings=[self._meeting()],
+            sessions=[self._session()],
+            race_results=[self._rr(dn=18, position=None)],
+            champ_drv=[self._cd(dn=18, pts=0.0)],
+            drivers=[self._driver(dn=18)],
+        )
+        self.assertEqual(rows[0]['races_entered'], 1)
+        self.assertEqual(rows[0]['races_classified'], 0)
+
+    def test_percent_of_team_only_counts_points_scored_for_that_team(self):
+        """A driver promoted mid-season: earlier points belong to the old team."""
+        def rr(sk, dn, pos, pts):
+            r = self._rr(sk=sk, dn=dn, position=pos)
+            r['points'] = pts
+            return r
+        rows = self._run_and_capture(
+            meetings=[self._meeting(101, '2026-03-01'), self._meeting(102, '2026-03-15')],
+            sessions=[self._session(1001, 101), self._session(1002, 102)],
+            race_results=[rr(1001, 30, 1, 25.0), rr(1001, 1, 2, 18.0),
+                          rr(1002, 30, 2, 18.0), rr(1002, 1, 1, 25.0)],
+            champ_drv=[self._cd(1001, 30, 25.0), self._cd(1001, 1, 18.0),
+                       self._cd(1002, 30, 43.0), self._cd(1002, 1, 43.0)],
+            champ_teams=[self._ct(1001, 'Racing Bulls', 25.0), self._ct(1001, 'Red Bull Racing', 18.0),
+                         self._ct(1002, 'Racing Bulls', 25.0), self._ct(1002, 'Red Bull Racing', 61.0)],
+            drivers=[self._driver(1001, 30, 'Racing Bulls'), self._driver(1001, 1, 'Red Bull Racing'),
+                     self._driver(1002, 30, 'Red Bull Racing'), self._driver(1002, 1, 'Red Bull Racing')],
+        )
+        final = {r['driver_number']: r for r in rows if r['round_number'] == 2}
+        # #30 scored 18 of Red Bull's 61 after moving (not 43/61)
+        self.assertAlmostEqual(final[30]['percent_of_team_points'], 18 / 61 * 100, places=3)
+        self.assertAlmostEqual(final[1]['percent_of_team_points'], 43 / 61 * 100, places=3)
 
     def test_points_scored_from_championship_drivers(self):
         rows = self._run_and_capture(
@@ -5205,9 +5290,15 @@ class TestIngestSeasonConstructorStats(unittest.TestCase):
             data = table_data.get(name, [])
             m = MagicMock()
             m.select.return_value.eq.return_value.execute.return_value.data = data
-            m.select.return_value.in_.return_value.execute.return_value.data = data
-            # _query_in_all uses .range().execute().data (pagination — one page, then empty)
-            m.select.return_value.in_.return_value.range.return_value.execute.return_value.data = data
+            # Unpaginated reads are capped like PostgREST's max-rows.
+            m.select.return_value.in_.return_value.execute.return_value.data = data[:1000]
+            # _query_in_all paginates via .range(start, end) — serve the real slice
+            # so tests can exercise data beyond the 1000-row page boundary.
+            def _range(start, end, _data=data):
+                page = MagicMock()
+                page.execute.return_value.data = _data[start:end + 1]
+                return page
+            m.select.return_value.in_.return_value.range.side_effect = _range
 
             def capture(rows, **kwargs):
                 if name == 'season_constructor_stats':
@@ -5223,6 +5314,24 @@ class TestIngestSeasonConstructorStats(unittest.TestCase):
         with patch('ingest.openf1.get_meetings', return_value=meetings):
             ingest_season_constructor_stats(client, 2026)
         return upserted
+
+    def test_drivers_beyond_first_page_are_mapped_to_teams(self):
+        """Regression: drivers rows past PostgREST's 1000-row cap must still be read,
+        otherwise late-season points never reach the constructor's race_points."""
+        filler = [self._driver(sk=9000 + i // 22, dn=i % 22 + 1, team='Filler')
+                  for i in range(1000)]
+        rr = self._rr(dn=44, position=1)
+        rr['points'] = 25.0
+        rows = self._run_and_capture(
+            meetings=[self._meeting()],
+            sessions=[self._session()],
+            race_results=[rr],
+            champ_teams=[self._ct(pts=25.0)],
+            drivers=filler + [self._driver(dn=44, team='Red Bull Racing')],
+        )
+        rbr = next(r for r in rows if r['team_name'] == 'Red Bull Racing')
+        self.assertEqual(rbr['race_points'], 25.0)
+        self.assertEqual(rbr['race_points'] + rbr['sprint_points'], rbr['points_scored'])
 
     def test_team_win_counted(self):
         rows = self._run_and_capture(
@@ -5502,6 +5611,17 @@ class TestComputeLapsLedBySk(unittest.TestCase):
         result = _compute_laps_led_by_sk(laps, rr, [])
         self.assertEqual(result[1][44], 2)
 
+    def test_phantom_lap_past_race_distance_not_credited(self):
+        # OpenF1 occasionally emits a lap 3 row for the winner of a 2-lap race
+        laps = [
+            self._lap(1, 44, 1, '2026-01-01T13:00:00'),
+            self._lap(1, 44, 2, '2026-01-01T13:01:30'),
+            self._lap(1, 44, 3, '2026-01-01T13:03:00'),
+        ]
+        rr = [self._rr(1, 44, 2)]
+        result = _compute_laps_led_by_sk(laps, rr, [])
+        self.assertEqual(result[1][44], 2)
+
     def test_leader_is_earliest_date_start(self):
         # driver 44 starts lap 1 earlier than driver 1 → 44 leads
         laps = [
@@ -5604,6 +5724,221 @@ class TestComputeLapsLedBySk(unittest.TestCase):
         result = _compute_laps_led_by_sk(laps, rr, [])
         self.assertEqual(result[1][44], 1)
         self.assertEqual(result[2][33], 1)
+
+
+# ===========================================================================
+# ingest_teammate_comparisons
+# ===========================================================================
+
+class TestIngestTeammateComparisons(unittest.TestCase):
+    """One row per teammate pair per session — raw data for a future rating model."""
+
+    MEETING = {'meeting_key': 101, 'date_start': '2026-03-15'}
+
+    def _sessions(self):
+        return [
+            {'session_key': 2001, 'meeting_key': 101, 'session_name': 'Qualifying',
+             'session_type': 'Qualifying', 'date_start': '2026-03-14T15:00:00+00:00'},
+            {'session_key': 1001, 'meeting_key': 101, 'session_name': 'Race',
+             'session_type': 'Race', 'date_start': '2026-03-15T15:00:00+00:00'},
+        ]
+
+    def _drivers(self, pairs):
+        return [{'session_key': sk, 'driver_number': dn, 'team_name': team}
+                for sk, dn, team in pairs]
+
+    def _run(self, *, drivers, qual_results=(), race_results=(), grid=(), laps=(),
+             pit_stops=(), sessions=None):
+        table_data = {
+            'races': [self.MEETING],
+            'sessions': sessions if sessions is not None else self._sessions(),
+            'drivers': list(drivers),
+            'qualifying_results': list(qual_results),
+            'race_results': list(race_results),
+            'starting_grid': list(grid),
+            'laps': list(laps),
+            'pit_stops': list(pit_stops),
+        }
+        upserted: list[dict] = []
+
+        def table_side(name):
+            data = table_data.get(name, [])
+            m = MagicMock()
+            m.select.return_value.eq.return_value.execute.return_value.data = data
+
+            def _range(start, end, _data=data):
+                page = MagicMock()
+                page.execute.return_value.data = _data[start:end + 1]
+                return page
+            m.select.return_value.in_.return_value.range.side_effect = _range
+
+            def capture(rows, **kwargs):
+                if name == 'teammate_comparisons':
+                    upserted.extend(rows)
+                return MagicMock()
+            m.upsert.side_effect = capture
+            return m
+
+        client = MagicMock()
+        client.table.side_effect = table_side
+        ingest_teammate_comparisons(client, 2026)
+        return upserted
+
+    def _qr(self, dn, pos, q1=None, q2=None, q3=None, dsq=False):
+        return {'session_key': 2001, 'driver_number': dn, 'position': pos, 'dsq': dsq,
+                'q1_time': q1, 'q2_time': q2, 'q3_time': q3}
+
+    def _rr(self, dn, pos, laps=50, dnf=False, dns=False, dsq=False):
+        return {'session_key': 1001, 'driver_number': dn, 'position': pos,
+                'dnf': dnf, 'dns': dns, 'dsq': dsq, 'number_of_laps': laps}
+
+    def _laps(self, dn, times, pit_out=()):
+        return [{'session_key': 1001, 'driver_number': dn, 'lap_number': i + 1,
+                 'lap_duration': t, 'is_pit_out_lap': (i + 1) in pit_out}
+                for i, t in enumerate(times)]
+
+    def _team(self, sks=(2001, 1001), a=12, b=63, team='Mercedes'):
+        return self._drivers([(sk, dn, team) for sk in sks for dn in (a, b)])
+
+    def _row(self, rows, session_name):
+        return next(r for r in rows if r['session_name'] == session_name)
+
+    # --- qualifying -----------------------------------------------------------
+
+    def test_quali_gap_uses_latest_phase_both_set_a_time(self):
+        rows = self._run(
+            drivers=self._team(),
+            qual_results=[self._qr(12, 1, 90.0, 89.5, 89.0),
+                          self._qr(63, 4, 90.2, 89.6, 89.3)],
+        )
+        q = self._row(rows, 'Qualifying')
+        self.assertEqual((q['driver_a'], q['driver_b']), (12, 63))
+        self.assertEqual(q['quali_phase'], 3)
+        self.assertAlmostEqual(q['quali_gap_s'], -0.3)
+        self.assertAlmostEqual(q['quali_gap_pct'], -0.3 / 89.3 * 100, places=3)
+        self.assertEqual(q['ahead_driver'], 12)
+
+    def test_quali_falls_back_to_q2_when_one_driver_missed_q3(self):
+        rows = self._run(
+            drivers=self._team(),
+            qual_results=[self._qr(12, 8, 90.0, 89.5, 89.0), self._qr(63, 12, 90.1, 89.8)],
+        )
+        q = self._row(rows, 'Qualifying')
+        self.assertEqual(q['quali_phase'], 2)
+        self.assertAlmostEqual(q['quali_gap_s'], -0.3)
+
+    def test_quali_excluded_driver_has_nc_status_and_no_head_to_head(self):
+        rows = self._run(
+            drivers=self._team(),
+            qual_results=[self._qr(12, 3, 90.0), self._qr(63, None, 90.5)],
+        )
+        q = self._row(rows, 'Qualifying')
+        self.assertEqual(q['b_status'], 'nc')
+        self.assertIsNone(q['ahead_driver'])
+        self.assertAlmostEqual(q['quali_gap_s'], -0.5)  # times still comparable
+
+    # --- race -----------------------------------------------------------------
+
+    def test_race_head_to_head_and_grid_from_meeting_qualifying(self):
+        rows = self._run(
+            drivers=self._team(),
+            race_results=[self._rr(12, 5), self._rr(63, 2)],
+            grid=[{'session_key': 2001, 'driver_number': 12, 'position': 1},
+                  {'session_key': 2001, 'driver_number': 63, 'position': 4}],
+        )
+        r = self._row(rows, 'Race')
+        self.assertEqual(r['ahead_driver'], 63)
+        self.assertEqual((r['a_grid'], r['b_grid']), (1, 4))
+        self.assertEqual((r['a_status'], r['b_status']), ('classified', 'classified'))
+
+    def test_race_no_head_to_head_when_a_driver_did_not_finish(self):
+        rows = self._run(
+            drivers=self._team(),
+            race_results=[self._rr(12, None, dnf=True), self._rr(63, 2)],
+        )
+        r = self._row(rows, 'Race')
+        self.assertEqual(r['a_status'], 'dnf')
+        self.assertIsNone(r['ahead_driver'])
+
+    def test_race_not_classified_status(self):
+        rows = self._run(drivers=self._team(),
+                         race_results=[self._rr(12, None), self._rr(63, 9)])
+        self.assertEqual(self._row(rows, 'Race')['a_status'], 'nc')
+
+    def test_paired_pace_excludes_lap1_pit_laps_and_neutralised_laps(self):
+        # lap1 slow start; lap 4 SC (>107%); #12 pits on lap 3 (in-lap 3, out-lap 4)
+        a = [100.0, 90.0, 95.0, 130.0, 90.2, 90.4]
+        b = [101.0, 91.0, 91.0, 131.0, 91.2, 91.4]
+        rows = self._run(
+            drivers=self._team(),
+            race_results=[self._rr(12, 1, laps=6), self._rr(63, 2, laps=6)],
+            laps=self._laps(12, a, pit_out=(4,)) + self._laps(63, b),
+            pit_stops=[{'session_key': 1001, 'driver_number': 12, 'lap_number': 3}],
+        )
+        r = self._row(rows, 'Race')
+        self.assertEqual(r['pace_laps'], 3)  # laps 2, 5, 6
+        self.assertAlmostEqual(r['pace_gap_median_s'], -1.0)
+        self.assertAlmostEqual(r['a_pace_median_s'], 90.2)
+
+    # --- pairing ---------------------------------------------------------------
+
+    def test_teammates_resolved_per_session_for_mid_season_swaps(self):
+        sessions = [
+            {'session_key': 1001, 'meeting_key': 101, 'session_name': 'Race',
+             'session_type': 'Race', 'date_start': '2026-03-15'},
+            {'session_key': 1002, 'meeting_key': 101, 'session_name': 'Sprint',
+             'session_type': 'Race', 'date_start': '2026-03-14'},
+        ]
+        drivers = self._drivers([(1001, 3, 'Red Bull Racing'), (1001, 6, 'Red Bull Racing'),
+                                 (1002, 3, 'Red Bull Racing'), (1002, 30, 'Red Bull Racing')])
+        rr = [dict(self._rr(3, 1), session_key=sk) for sk in (1001, 1002)] + \
+             [self._rr(6, 2), dict(self._rr(30, 2), session_key=1002)]
+        rows = self._run(drivers=drivers, race_results=rr, sessions=sessions)
+        pairs = {(r['session_key'], r['driver_a'], r['driver_b']) for r in rows}
+        self.assertEqual(pairs, {(1001, 3, 6), (1002, 3, 30)})
+
+    def test_three_driver_team_yields_every_pair(self):
+        drivers = self._drivers([(2001, dn, 'Haas F1 Team') for dn in (31, 50, 87)])
+        rows = self._run(
+            drivers=drivers,
+            qual_results=[self._qr(31, 10, 90.0), self._qr(50, 15, 90.4), self._qr(87, 12, 90.2)],
+        )
+        self.assertEqual({(r['driver_a'], r['driver_b']) for r in rows},
+                         {(31, 50), (31, 87), (50, 87)})
+
+    def test_rows_have_identical_keys_for_bulk_upsert(self):
+        rows = self._run(
+            drivers=self._team(),
+            qual_results=[self._qr(12, 1, 90.0), self._qr(63, 2, 90.1)],
+            race_results=[self._rr(12, None, dnf=True), self._rr(63, 2)],
+        )
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertEqual(tuple(r.keys()), TEAMMATE_COMPARISON_COLUMNS)
+
+    def test_sessions_without_results_are_skipped(self):
+        rows = self._run(drivers=self._team())
+        self.assertEqual(rows, [])
+
+
+
+class TestQueryInAllOrdering(unittest.TestCase):
+    """Pagination is only safe over a fixed ordering."""
+
+    def test_order_by_applies_each_column_in_sequence(self):
+        q = MagicMock()
+        q.order.return_value = q
+        _REAL_ORDER_BY(q, ['session_key', 'driver_number'])
+        self.assertEqual(q.order.call_args_list, [call('session_key'), call('driver_number')])
+
+    def test_query_in_all_orders_by_every_selected_column(self):
+        client = MagicMock()
+        client.table.return_value.select.return_value.in_.return_value.range.return_value \
+            .execute.return_value.data = []
+        with patch('ingest._order_by', side_effect=lambda q, cols: q) as ob:
+            _query_in_all(client, 'drivers', 'session_key, driver_number,team_name',
+                          'session_key', [1])
+        self.assertEqual(ob.call_args.args[1], ['session_key', 'driver_number', 'team_name'])
 
 
 if __name__ == "__main__":

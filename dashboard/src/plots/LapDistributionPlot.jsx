@@ -25,6 +25,10 @@ function getCompound(driverNumber, lapNumber, stintsByDriver) {
   return (stint?.compound ?? 'UNKNOWN').toUpperCase()
 }
 
+// A KDE over a handful of points is mostly the kernel shape, not the data —
+// below this many clean laps we show the individual laps only.
+const MIN_VIOLIN_LAPS = 8
+
 // Deterministic jitter: stable across renders, unique per driver+lap combination
 function jitter(driverNumber, lapNumber, spread = 0.25) {
   const hash = ((driverNumber * 2654435761) ^ (lapNumber * 2246822519)) >>> 0
@@ -84,7 +88,9 @@ export default function LapDistributionPlot({ sessionKey, isMobile }) {
   const driverIndex = Object.fromEntries(orderedDrivers.map((r, i) => [r.driver_number, i]))
 
   // Horizontal violin traces — team-coloured, one per driver
-  const violinTraces = orderedDrivers.map(r => {
+  const violinTraces = orderedDrivers
+    .filter(r => (lapsByDriver[r.driver_number]?.length ?? 0) >= MIN_VIOLIN_LAPS)
+    .map(r => {
     const driver = driverMap[r.driver_number] ?? {}
     const rawColour = driver.team_colour ?? '888888'
     const colour = `#${rawColour.replace('#', '')}`

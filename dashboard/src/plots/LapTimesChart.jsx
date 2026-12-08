@@ -1,5 +1,6 @@
 import Plot from '../components/ResponsivePlot'
-import { compoundColour } from '../utils/compounds'
+import { compoundColour, COMPOUND_COLOURS } from '../utils/compounds'
+import { NEUTRALISATION_STYLES } from '../utils/raceControl'
 import { assignPhases } from '../utils/qualifying'
 
 // Sector colours — distinct from compound colours
@@ -28,6 +29,12 @@ function hexToRgba(hex, alpha) {
 // MAIN_DOMAIN[0]) is where Plotly renders the x-axis ticks and title.
 const MAIN_DOMAIN  = [0.22, 1]
 const STRIP_DOMAIN = [0,    0.11]
+
+function formatDuration(seconds) {
+  const m = Math.floor(seconds / 60)
+  const sec = Math.floor(seconds % 60)
+  return `${m}:${String(sec).padStart(2, '0')}`
+}
 
 function capitalize(s) {
   return s ? s[0] + s.slice(1).toLowerCase() : s
@@ -110,10 +117,33 @@ function SectorBarChart({ laps, stints, pitStops, safetyCarPeriods, phaseEvents,
 
   const maxLap = Math.max(...validLaps.map(l => l.lap_number))
   const maxTime = Math.max(...validLaps.map(l => l.lap_duration))
-  const yMax = maxTime * 1.05
+
+  // Cap the axis so a single huge lap (e.g. one spanning a red-flag suspension)
+  // doesn't flatten every other bar. 2× the median keeps SC/VSC and pit laps
+  // fully visible; anything longer is clipped and labelled with its real time.
+  const sortedDur = validLaps.map(l => l.lap_duration).sort((a, b) => a - b)
+  const median = sortedDur[Math.floor(sortedDur.length / 2)]
+  const yCap = median * 2
+  const yMax = Math.min(maxTime, yCap) * 1.05
+  const clippedLaps = validLaps.filter(l => l.lap_duration > yCap)
 
   const shapes = []
   const annotations = []
+
+  for (const l of clippedLaps) {
+    annotations.push({
+      x: l.lap_number,
+      y: yMax,
+      xref: 'x', yref: 'y',
+      text: `▲ ${formatDuration(l.lap_duration)}`,
+      showarrow: false,
+      font: { size: 9, color: '#fafafa' },
+      bgcolor: 'rgba(24,24,27,0.85)',
+      xanchor: 'left', yanchor: 'top',
+      xshift: 6,
+      hovertext: `Lap ${l.lap_number}: ${l.lap_duration.toFixed(3)}s (axis clipped)`,
+    })
+  }
 
   // ── Compound strip bar traces (subplot on y2/x2) ──────────────────────────
   // Each stint is a single wide bar with makeStripMarker() — gives proper
@@ -135,7 +165,7 @@ function SectorBarChart({ laps, stints, pitStops, safetyCarPeriods, phaseEvents,
 
       coveredRanges.push({ lapStart, lapEnd })
 
-      const key = compound + (isFresh ? '_fresh' : '_used')
+      const key = compound === 'UNKNOWN' ? 'UNKNOWN' : compound + (isFresh ? '_fresh' : '_used')
       const isFirst = !seenCompoundKeys.has(key)
       if (isFirst) seenCompoundKeys.add(key)
 
@@ -144,17 +174,17 @@ function SectorBarChart({ laps, stints, pitStops, safetyCarPeriods, phaseEvents,
 
       stripTraces.push({
         type: 'bar',
-        name: (compound === 'UNKNOWN' ? '?' : capitalize(compound)) + (isFresh ? '' : ' (used)'),
+        name: compound === 'UNKNOWN' ? 'Unknown' : capitalize(compound) + (isFresh ? '' : ' (used)'),
         x: [midLap],
         y: [1],
         width: [width],
         base: [0],
-        marker: makeStripMarker(colour, isFresh),
+        marker: makeStripMarker(colour, isFresh || compound === 'UNKNOWN'),
         xaxis: 'x2',
         yaxis: 'y2',
         legendgroup: key,
         showlegend: isFirst,
-        hovertemplate: `${compound === 'UNKNOWN' ? '?' : capitalize(compound)}${isFresh ? '' : ' (used)'}<br>Laps ${lapStart}–${lapEnd}<extra></extra>`,
+        hovertemplate: `${compound === 'UNKNOWN' ? 'Unknown compound' : capitalize(compound) + (isFresh ? '' : ' (used)')}<br>Laps ${lapStart}–${lapEnd}<extra></extra>`,
       })
     }
   }
@@ -175,21 +205,17 @@ function SectorBarChart({ laps, stints, pitStops, safetyCarPeriods, phaseEvents,
     for (const { lapStart, lapEnd } of gaps) {
       stripTraces.push({
         type: 'bar',
-        name: '?',
+        name: 'Unknown',
         x: [(lapStart + lapEnd) / 2],
         y: [1],
         width: [lapEnd - lapStart + 1],
         base: [0],
-        marker: {
-          color: 'rgba(255,255,255,0.65)',
-          pattern: { shape: '/', bgcolor: '#444444', size: 8 },
-          line: { color: 'rgba(0,0,0,0.15)', width: 0.5 },
-        },
+        marker: makeStripMarker(COMPOUND_COLOURS.UNKNOWN, true),
         xaxis: 'x2',
         yaxis: 'y2',
-        legendgroup: 'UNKNOWN_gap',
-        showlegend: !seenCompoundKeys.has('UNKNOWN_gap') && (() => { seenCompoundKeys.add('UNKNOWN_gap'); return true })(),
-        hovertemplate: `?<br>Laps ${lapStart}–${lapEnd}<extra></extra>`,
+        legendgroup: 'UNKNOWN',
+        showlegend: !seenCompoundKeys.has('UNKNOWN') && (() => { seenCompoundKeys.add('UNKNOWN'); return true })(),
+        hovertemplate: `Unknown compound<br>Laps ${lapStart}–${lapEnd}<extra></extra>`,
       })
     }
   }
@@ -198,22 +224,22 @@ function SectorBarChart({ laps, stints, pitStops, safetyCarPeriods, phaseEvents,
   if (safetyCarPeriods) {
     for (const p of safetyCarPeriods) {
       if (p.lapStart == null || p.lapEnd == null) continue
-      const isSC = p.type === 'SC'
+      const style = NEUTRALISATION_STYLES[p.type] ?? NEUTRALISATION_STYLES.VSC
       shapes.push({
         type: 'rect',
         xref: 'x', yref: 'paper',
         x0: p.lapStart - 0.5, x1: p.lapEnd + 0.5,
         y0: MAIN_DOMAIN[0], y1: MAIN_DOMAIN[1],
-        fillcolor: isSC ? 'rgba(255,200,0,0.22)' : 'rgba(180,180,180,0.22)',
-        line: { color: isSC ? 'rgba(200,150,0,0.5)' : 'rgba(120,120,120,0.5)', width: 1 },
+        fillcolor: style.fill,
+        line: { color: style.line, width: 1 },
       })
       annotations.push({
         x: (p.lapStart + p.lapEnd) / 2,
         y: MAIN_DOMAIN[1] + 0.01,
         xref: 'x', yref: 'paper',
-        text: p.type,
+        text: style.label,
         showarrow: false,
-        font: { size: 9, color: isSC ? '#997700' : '#777' },
+        font: { size: 9, color: style.text },
         xanchor: 'center', yanchor: 'bottom',
       })
     }

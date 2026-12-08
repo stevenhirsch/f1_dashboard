@@ -1,5 +1,6 @@
 import Plot from '../components/ResponsivePlot'
 import { useRacePositionHistory } from '../hooks/useRacePositionHistory'
+import { parseNeutralisations, NEUTRALISATION_STYLES } from '../utils/raceControl'
 
 // Binary search: largest index i where arr[i] <= target. Returns -1 if none.
 function bisectRight(arr, target) {
@@ -42,18 +43,6 @@ export default function RacePositionChart({ sessionKey, qualifyingSessionKey, is
     lapNumsByDriver[lap.driver_number].push(lap.lap_number)
   }
 
-  // Reference lap timeline (race leader / driver with most laps) for SC mapping
-  const refDriverNum = [...results]
-    .sort((a, b) => (b.number_of_laps ?? 0) - (a.number_of_laps ?? 0))[0]?.driver_number
-  const refStarts = lapStartsByDriver[refDriverNum] ?? []
-  const refNums   = lapNumsByDriver[refDriverNum]   ?? []
-
-  function globalTimestampToLap(ms) {
-    const i = bisectRight(refStarts, ms)
-    if (i < 0) return 0
-    return refNums[i] ?? refNums[refNums.length - 1] ?? 0
-  }
-
   // ── Per-driver lap-indexed position series ──────────────────────────────────
 
   // Group position rows by driver; for each lap keep the last reading
@@ -74,7 +63,7 @@ export default function RacePositionChart({ sessionKey, qualifyingSessionKey, is
     lastPosByDriverLap[dn][lapNum] = row.position
   }
 
-  const maxLap = Math.max(...results.map(r => r.number_of_laps ?? 0), ...refNums)
+  const maxLap = Math.max(0, ...results.map(r => r.number_of_laps ?? 0))
 
   // Build x/y series per driver (include grid position at lap 0, forward-fill)
   const seriesByDriver = {}
@@ -117,42 +106,9 @@ export default function RacePositionChart({ sessionKey, qualifyingSessionKey, is
     return arr.indexOf(driverNumber) === 1
   }
 
-  // ── SC / VSC periods → lap numbers ─────────────────────────────────────────
+  // ── SC / VSC / red flag periods (shared parser, race-control lap numbers) ──
 
-  const scPeriods  = []
-  const vscPeriods = []
-
-  const sortedRC = [...raceControl].sort((a, b) => new Date(a.date) - new Date(b.date))
-
-  let scStart = null, vscStart = null
-  for (const row of sortedRC) {
-    if (row.category !== 'SafetyCar') continue
-    const msg = row.message ?? ''
-    const ms  = new Date(row.date).getTime()
-    const isVirtual = msg.includes('VIRTUAL')
-
-    if (!isVirtual) {
-      if (msg.includes('DEPLOYED') && scStart == null) {
-        scStart = ms
-      } else if (msg.includes('IN THIS LAP') && scStart != null) {
-        scPeriods.push({
-          lapStart: globalTimestampToLap(scStart),
-          lapEnd:   globalTimestampToLap(ms),
-        })
-        scStart = null
-      }
-    } else {
-      if (msg.includes('DEPLOYED') && vscStart == null) {
-        vscStart = ms
-      } else if (msg.includes('ENDING') && vscStart != null) {
-        vscPeriods.push({
-          lapStart: globalTimestampToLap(vscStart),
-          lapEnd:   globalTimestampToLap(ms),
-        })
-        vscStart = null
-      }
-    }
-  }
+  const neutralisations = parseNeutralisations(raceControl)
 
   // ── Plotly traces ───────────────────────────────────────────────────────────
 
@@ -185,43 +141,25 @@ export default function RacePositionChart({ sessionKey, qualifyingSessionKey, is
     }
   })
 
-  // Dummy traces for SC / VSC legend entries
-  const legendTraces = []
-  if (scPeriods.length > 0) {
-    legendTraces.push({
+  // Dummy traces for SC / VSC / RED legend entries
+  const legendTraces = ['SC', 'VSC', 'RED']
+    .filter(type => neutralisations.some(p => p.type === type))
+    .map(type => ({
       type: 'scatter', x: [null], y: [null], mode: 'markers',
-      marker: { symbol: 'square', size: 14, color: 'rgba(218,165,32,0.75)' },
-      name: 'SC', showlegend: true,
-    })
-  }
-  if (vscPeriods.length > 0) {
-    legendTraces.push({
-      type: 'scatter', x: [null], y: [null], mode: 'markers',
-      marker: { symbol: 'square', size: 14, color: 'rgba(180,180,100,0.55)' },
-      name: 'VSC', showlegend: true,
-    })
-  }
+      marker: { symbol: 'square', size: 14, color: NEUTRALISATION_STYLES[type].fill.replace(/[\d.]+\)$/, '0.75)') },
+      name: type === 'RED' ? 'Red flag' : type, showlegend: true,
+    }))
 
-  // ── Shapes (SC/VSC bands) ──────────────────────────────────────────────────
+  // ── Shapes (SC/VSC/RED bands) ──────────────────────────────────────────────
 
-  const shapes = [
-    ...scPeriods.map(p => ({
-      type: 'rect', xref: 'x', yref: 'paper',
-      x0: p.lapStart - 0.5, x1: p.lapEnd + 0.5,
-      y0: 0, y1: 1,
-      fillcolor: 'rgba(218,165,32,0.35)',
-      line: { width: 0 },
-      layer: 'below',
-    })),
-    ...vscPeriods.map(p => ({
-      type: 'rect', xref: 'x', yref: 'paper',
-      x0: p.lapStart - 0.5, x1: p.lapEnd + 0.5,
-      y0: 0, y1: 1,
-      fillcolor: 'rgba(180,180,100,0.25)',
-      line: { width: 0 },
-      layer: 'below',
-    })),
-  ]
+  const shapes = neutralisations.map(p => ({
+    type: 'rect', xref: 'x', yref: 'paper',
+    x0: p.lapStart - 0.5, x1: p.lapEnd + 0.5,
+    y0: 0, y1: 1,
+    fillcolor: NEUTRALISATION_STYLES[p.type].fill,
+    line: { width: 0 },
+    layer: 'below',
+  }))
 
   // ── Annotations: driver labels on the right ─────────────────────────────────
 

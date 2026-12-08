@@ -21,6 +21,17 @@ function formatOffsetLabel(gmtOffset) {
   return `UTC${sign}${match[2]}:${match[3]}`
 }
 
+// Sensor dropouts come through as exactly 0 °C — treat them as missing.
+// (A genuine 0 °C reading at an F1 race is not a realistic case.)
+function validTemp(v) {
+  return v == null || v === 0 ? null : v
+}
+
+function mean(values) {
+  const xs = values.filter(v => v != null)
+  return xs.length ? (xs.reduce((s, v) => s + v, 0) / xs.length).toFixed(1) : '—'
+}
+
 export default function WeatherStrip({ sessionKey, gmtOffset, weatherData: propData, isMobile }) {
   const { data: fetchedData, loading } = useWeather(propData != null ? null : sessionKey)
   const data = propData ?? fetchedData
@@ -33,8 +44,10 @@ export default function WeatherStrip({ sessionKey, gmtOffset, weatherData: propD
   const rainfall = data.map(r => r.rainfall ?? 0)
   const maxRain = Math.max(...rainfall, 1)
 
-  const avgAir = (data.reduce((s, r) => s + (r.air_temperature ?? 0), 0) / data.length).toFixed(1)
-  const avgTrack = (data.reduce((s, r) => s + (r.track_temperature ?? 0), 0) / data.length).toFixed(1)
+  const trackTemps = data.map(r => validTemp(r.track_temperature))
+  const airTemps = data.map(r => validTemp(r.air_temperature))
+  const avgAir = mean(airTemps)
+  const avgTrack = mean(trackTemps)
   const totalRain = rainfall.reduce((s, v) => s + v, 0).toFixed(1)
 
   const traces = [
@@ -43,7 +56,8 @@ export default function WeatherStrip({ sessionKey, gmtOffset, weatherData: propD
       mode: 'lines+markers',
       name: 'Track temp (°C)',
       x: timestamps,
-      y: data.map(r => r.track_temperature),
+      y: trackTemps,
+      connectgaps: true,
       line: { color: '#e10600', width: 2 },
       marker: { size: 4 },
       yaxis: 'y',
@@ -54,7 +68,8 @@ export default function WeatherStrip({ sessionKey, gmtOffset, weatherData: propD
       mode: 'lines+markers',
       name: 'Air temp (°C)',
       x: timestamps,
-      y: data.map(r => r.air_temperature),
+      y: airTemps,
+      connectgaps: true,
       line: { color: '#60a5fa', width: 2 },
       marker: { size: 4 },
       yaxis: 'y',

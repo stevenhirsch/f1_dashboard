@@ -76,11 +76,22 @@ function QualifyingResultsTable({ results, driverPhaseMap, topSpeedByDriver }) {
   // Only the official session_result flag marks a DSQ. Inferring it from
   // ordering misfires on grid penalties.
   const dsqDrivers = new Set(results.filter(r => r.dsq).map(r => r.driver_number))
+  // Once a classification is published, a driver left without a position was
+  // excluded (OpenF1 doesn't always set dsq — e.g. LAW, Mexico 2026). Skip this
+  // when no positions exist yet, or every driver would be flagged.
+  const hasClassification = results.some(r => r.position != null)
+  const ncDrivers = new Set(
+    results
+      .filter(r => hasClassification && r.position == null && !r.dsq)
+      .map(r => r.driver_number)
+  )
+  const excludedLabel = dn => (dsqDrivers.has(dn) ? 'DSQ' : ncDrivers.has(dn) ? 'NC' : null)
 
   const rows = []
   let normalPos = 0
   results.forEach((r, i) => {
-    const isDsq = dsqDrivers.has(r.driver_number)
+    const excluded = excludedLabel(r.driver_number)
+    const isDsq = excluded != null
     const driver = r.driver ?? {}
     const rawColour = driver.team_colour ?? '888888'
     const colour = `#${rawColour.replace('#', '')}`
@@ -91,15 +102,16 @@ function QualifyingResultsTable({ results, driverPhaseMap, topSpeedByDriver }) {
     // Separator logic: phase drop = elimination separator; phase rise = DSQ separator.
     if (i > 0) {
       const prevR = results[i - 1]
-      const prevDsq = dsqDrivers.has(prevR.driver_number)
+      const prevExcluded = excludedLabel(prevR.driver_number)
+      const prevDsq = prevExcluded != null
       const prevPhase = resolvePhase(prevR)
       const curPhase = resolvePhase(r)
 
       let sepLabel = null
       if (!prevDsq && !isDsq && prevPhase !== curPhase) {
         sepLabel = prevPhase === 'Q3' ? 'eliminated after Q2' : 'eliminated after Q1'
-      } else if (!prevDsq && isDsq) {
-        sepLabel = 'disqualified'
+      } else if (isDsq && prevExcluded !== excluded) {
+        sepLabel = excluded === 'DSQ' ? 'disqualified' : 'not classified'
       }
 
       if (sepLabel) {
@@ -132,7 +144,7 @@ function QualifyingResultsTable({ results, driverPhaseMap, topSpeedByDriver }) {
         }}
       >
         <td style={tdStyle({ color: isDsq ? THEME.red : THEME.muted, fontWeight: 'bold' })}>
-          {isDsq ? 'DSQ' : normalPos}
+          {isDsq ? excluded : normalPos}
         </td>
         <td style={tdStyle({ color: colour, fontWeight: 'bold' })}>
           {driver.name_acronym ?? r.driver_number}

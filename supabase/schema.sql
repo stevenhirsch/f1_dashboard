@@ -671,3 +671,77 @@ create table if not exists season_constructor_stats (
 
 alter table season_constructor_stats enable row level security;
 create policy "anon read" on season_constructor_stats for select to anon using (true);
+
+-- ---------------------------------------------------------------------------
+-- teammate_comparisons  (one row per teammate pair per session)
+-- Raw, car-controlled head-to-head data for a future driver-rating model.
+-- Teammates are resolved per session from `drivers`, so mid-season swaps and
+-- stand-ins pair correctly. Each pair is stored once with driver_a < driver_b;
+-- signed gaps are a − b (negative = driver_a faster). Rebuilt per year by
+-- ingest_teammate_comparisons (runs with --season-stats and --meeting).
+--
+-- Status values: classified | dnf | dns | dsq | nc (not classified)
+-- Quali columns are filled for Qualifying / Sprint Qualifying sessions,
+-- race columns for Race / Sprint sessions; the others are null.
+-- ---------------------------------------------------------------------------
+create table if not exists teammate_comparisons (
+    session_key        integer not null references sessions(session_key),
+    driver_a           integer not null,
+    driver_b           integer not null check (driver_a < driver_b),
+    year               integer not null,
+    meeting_key        integer not null,
+    session_name       text    not null,   -- Race | Sprint | Qualifying | Sprint Qualifying
+    session_date       timestamptz,
+    team_name          text    not null,
+    -- Classification (all sessions)
+    a_status           text,
+    b_status           text,
+    a_position         integer,
+    b_position         integer,
+    ahead_driver       integer,            -- null unless both classified
+    -- Race / Sprint
+    a_grid             integer,
+    b_grid             integer,
+    a_laps             integer,
+    b_laps             integer,
+    pace_laps          integer,            -- green-flag laps both completed (excl. lap 1, in/out laps, >107% of median)
+    a_pace_median_s    numeric,
+    b_pace_median_s    numeric,
+    pace_gap_median_s  numeric,            -- median of per-lap (a − b) over those paired laps
+    -- Qualifying / Sprint Qualifying
+    quali_phase        integer,            -- latest phase (1–3) where both set a time
+    a_quali_time_s     numeric,
+    b_quali_time_s     numeric,
+    quali_gap_s        numeric,            -- a − b in quali_phase
+    quali_gap_pct      numeric,            -- (a − b) / b × 100
+    primary key (session_key, driver_a, driver_b)
+);
+
+create index if not exists teammate_comparisons_year_idx on teammate_comparisons (year);
+
+alter table teammate_comparisons enable row level security;
+create policy "anon read" on teammate_comparisons for select to anon using (true);
+
+-- Directional view: one row per (driver, teammate), gaps signed driver − teammate.
+-- Handy for "all of driver X's comparisons" without OR-ing on driver_a/driver_b.
+create or replace view teammate_comparisons_by_driver with (security_invoker = true) as
+select session_key, year, meeting_key, session_name, session_date, team_name,
+       driver_a as driver_number, driver_b as teammate_number,
+       a_status as status, b_status as teammate_status,
+       a_position as position, b_position as teammate_position,
+       case when ahead_driver is null then null else ahead_driver = driver_a end as finished_ahead,
+       a_grid as grid, b_grid as teammate_grid,
+       pace_laps, pace_gap_median_s,
+       quali_phase, quali_gap_s, quali_gap_pct
+from teammate_comparisons
+union all
+select session_key, year, meeting_key, session_name, session_date, team_name,
+       driver_b, driver_a,
+       b_status, a_status,
+       b_position, a_position,
+       case when ahead_driver is null then null else ahead_driver = driver_b end,
+       b_grid, a_grid,
+       pace_laps, -pace_gap_median_s,
+       quali_phase, -quali_gap_s,
+       round(-quali_gap_s / nullif(a_quali_time_s, 0) * 100, 4)  -- relative to the teammate's time
+from teammate_comparisons;

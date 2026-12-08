@@ -1,5 +1,6 @@
 import { supabase } from '../supabaseClient'
 import { METRIC_META } from './definitions'
+import { fetchAll } from '../utils/fetchAll'
 
 // Entry point — routes tool calls to the right handler.
 // Returns a result string the model can read.
@@ -73,24 +74,31 @@ async function aggregateMetric(
   }
 
   // 5. Driver acronym lookup for labelling
-  const { data: allDrivers } = await supabase
+  // Season-wide reads are paginated — PostgREST caps responses at 1000 rows.
+  const { data: allDrivers } = await fetchAll(() => supabase
     .from('drivers')
-    .select('driver_number, name_acronym')
+    .select('session_key, driver_number, name_acronym')
     .in('session_key', sessionKeys)
+    .order('session_key')
+    .order('driver_number'))
   const acrByNumber = {}
   for (const d of (allDrivers ?? [])) {
     if (!acrByNumber[d.driver_number]) acrByNumber[d.driver_number] = d.name_acronym
   }
 
   // 6. Query the metric table
-  let q = supabase
-    .from(meta.table)
-    .select(`session_key, driver_number, ${metric}`)
-    .in('session_key', sessionKeys)
-    .not(metric, 'is', null)
-  if (driverNumber) q = q.eq('driver_number', driverNumber)
-
-  const { data: rows, error } = await q
+  const { data: rows, error } = await fetchAll(() => {
+    let q = supabase
+      .from(meta.table)
+      .select(`session_key, driver_number, ${metric}`)
+      .in('session_key', sessionKeys)
+      .not(metric, 'is', null)
+    if (driverNumber) q = q.eq('driver_number', driverNumber)
+    q = q.order('session_key').order('driver_number')
+    // finish the primary key so page order is stable
+    const tieBreak = { lap_metrics: 'lap_number', stint_metrics: 'stint_number' }[meta.table]
+    return tieBreak ? q.order(tieBreak) : q
+  })
   if (error) return `Query error: ${error.message}`
   if (!rows?.length) {
     return `No ${metric} data found${resolvedAcr ? ` for ${resolvedAcr}` : ''}${race ? ` at ${race}` : ''}.`

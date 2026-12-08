@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 export function useSeasonSummary(year) {
   const [data, setData] = useState(null)
@@ -53,28 +54,46 @@ export function useSeasonSummary(year) {
             Promise.all([
               supabase.from('season_driver_stats').select('*').eq('year', year),
               supabase.from('season_constructor_stats').select('*').eq('year', year),
-              supabase
+              // Paginated: a full season of drivers/pit_stops exceeds the 1000-row cap.
+              fetchAll(() => supabase
                 .from('drivers')
                 .select('session_key, driver_number, full_name, name_acronym, team_name, team_colour')
-                .in('session_key', allSessionKeys),
-              supabase
+                .in('session_key', allSessionKeys)
+                .order('session_key')
+                .order('driver_number')),
+              fetchAll(() => supabase
                 .from('pit_stops')
-                .select('session_key, driver_number, stop_duration, lane_duration')
-                .in('session_key', raceSessionKeys),
+                .select('session_key, driver_number, lap_number, stop_duration, lane_duration')
+                .in('session_key', raceSessionKeys)
+                .order('session_key')
+                .order('driver_number')
+                .order('lap_number')),
             ]).then(([driverStatsRes, constructorStatsRes, driversRes, pitStopsRes]) => {
               const driverStats     = driverStatsRes.data ?? []
               const constructorStats = constructorStatsRes.data ?? []
               const driversRaw      = driversRes.data ?? []
               const pitStops        = pitStopsRes.data ?? []
 
-              // Driver metadata: use last-seen session entry per driver_number
+              // Chronological session order (session_key isn't monotonic with date,
+              // e.g. rescheduled rounds get later keys).
+              const mkOrder = {}
+              races.forEach((r, i) => { mkOrder[r.meeting_key] = i })
+              const skOrder = {}
+              for (const s of sessions) skOrder[s.session_key] = mkOrder[s.meeting_key] ?? -1
+              const driversChrono = [...driversRaw].sort(
+                (a, b) => (skOrder[a.session_key] ?? -1) - (skOrder[b.session_key] ?? -1)
+              )
+
+              // Driver metadata: latest non-null value per field, so a session where
+              // OpenF1 omits team_name (common for stand-ins) doesn't blank it out.
               const driverMeta = {}
-              for (const d of driversRaw) {
+              for (const d of driversChrono) {
+                const prev = driverMeta[d.driver_number] ?? {}
                 driverMeta[d.driver_number] = {
-                  full_name:    d.full_name,
-                  name_acronym: d.name_acronym,
-                  team_name:    d.team_name,
-                  team_colour:  d.team_colour ? `#${d.team_colour}` : '#888888',
+                  full_name:    d.full_name    ?? prev.full_name,
+                  name_acronym: d.name_acronym ?? prev.name_acronym,
+                  team_name:    d.team_name    ?? prev.team_name,
+                  team_colour:  d.team_colour ? `#${d.team_colour}` : (prev.team_colour ?? '#888888'),
                 }
               }
 

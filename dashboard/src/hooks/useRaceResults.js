@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 export function useRaceResults(sessionKey, qualifyingSessionKey) {
   const [data, setData] = useState(null)
@@ -24,10 +25,12 @@ export function useRaceResults(sessionKey, qualifyingSessionKey) {
             .select('driver_number, position')
             .eq('session_key', qualifyingSessionKey)
         : Promise.resolve({ data: [] }),
-      supabase
+      fetchAll(() => supabase
         .from('laps')
-        .select('driver_number, lap_duration, st_speed, is_pit_out_lap')
-        .eq('session_key', sessionKey),
+        .select('driver_number, lap_number, lap_duration, st_speed, is_pit_out_lap')
+        .eq('session_key', sessionKey)
+        .order('lap_number')
+        .order('driver_number')),
     ]).then(([resultsRes, driversRes, gridRes, lapsRes]) => {
       const results = resultsRes.data ?? []
       const driverMap = Object.fromEntries(

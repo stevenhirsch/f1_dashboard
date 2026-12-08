@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../supabaseClient'
+import { fetchAll } from '../utils/fetchAll'
 
 export function useRacePositionHistory(sessionKey, qualifyingSessionKey) {
   const [data, setData] = useState(null)
@@ -10,18 +11,19 @@ export function useRacePositionHistory(sessionKey, qualifyingSessionKey) {
     setLoading(true)
 
     Promise.all([
-      // High limit — position table has many rows for a full race
-      supabase
+      // Paginated — .limit() can't exceed the server's 1000-row cap
+      fetchAll(() => supabase
         .from('position')
         .select('driver_number,date,position')
         .eq('session_key', sessionKey)
         .order('date')
-        .limit(200000),
-      supabase
+        .order('driver_number')),
+      fetchAll(() => supabase
         .from('laps')
         .select('driver_number,lap_number,date_start')
         .eq('session_key', sessionKey)
-        .order('lap_number'),
+        .order('lap_number')
+        .order('driver_number')),
       supabase
         .from('race_results')
         .select('driver_number,position,dnf,dns,dsq,number_of_laps')
@@ -32,7 +34,7 @@ export function useRacePositionHistory(sessionKey, qualifyingSessionKey) {
         .eq('session_key', sessionKey),
       supabase
         .from('race_control')
-        .select('date,category,message')
+        .select('date,lap_number,category,flag,message')
         .eq('session_key', sessionKey)
         .order('date'),
       qualifyingSessionKey
