@@ -108,7 +108,7 @@ function Footer() {
           rel="noopener noreferrer"
           style={{ color: THEME.muted, display: 'flex', alignItems: 'center', gap: '0.4rem', textDecoration: 'none' }}
         >
-          <img src="github.svg" alt="GitHub" className="logo-dance" style={{ height: '16px', width: '16px', filter: 'invert(0.6)' }} />
+          <img src="github.svg" alt="GitHub" style={{ height: '16px', width: '16px', filter: 'invert(0.6)' }} />
           stevenhirsch/f1_dashboard
         </a>
         <span>© {CURRENT_YEAR} Steven Hirsch</span>

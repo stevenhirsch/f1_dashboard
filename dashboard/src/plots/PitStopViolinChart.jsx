@@ -9,13 +9,6 @@ const THEME = {
   gold: '#f59e0b',
 }
 
-// Palette for colouring points by round (up to 24 rounds)
-const ROUND_COLORS = [
-  '#60a5fa', '#f97316', '#a3e635', '#e879f9',
-  '#34d399', '#fb923c', '#818cf8', '#f43f5e',
-  '#22d3ee', '#facc15', '#c084fc', '#4ade80',
-]
-
 function quantile(sorted, p) {
   const idx = p * (sorted.length - 1)
   const lo = Math.floor(idx)
@@ -64,16 +57,9 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
   // Sort: fastest constructor at top → reverse for Plotly (draws bottom-to-top)
   const ordered = [...entries].reverse()
 
-  // Collect all distinct rounds across all stops
-  const allRounds = [...new Set(
-    Object.values(pitStopsByTeam).flat().map(s => s.round).filter(r => r != null)
-  )].sort((a, b) => a - b)
-  const roundColorMap = Object.fromEntries(allRounds.map((r, i) => [r, ROUND_COLORS[i % ROUND_COLORS.length]]))
-
   const traces = ordered.map(({ team }) => {
     const stops = pitStopsByTeam[team]
     const colour = constructorColour?.[team] ?? '#888888'
-    const markerColors = stops.map(s => s.round != null ? roundColorMap[s.round] : colour)
     return {
       type: 'violin',
       orientation: 'h',
@@ -85,8 +71,10 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
       points: 'all',
       jitter: 0.4,
       pointpos: 0,
+      // Points take the team colour; the race is named in the hover instead.
+      text: stops.map(s => (s.round != null ? roundLabels?.[s.round] ?? `R${s.round}` : '')),
       marker: {
-        color: markerColors,
+        color: colour,
         size: isMobile ? 5 : 6,
         opacity: 0.85,
         line: { color: 'rgba(0,0,0,0.3)', width: 0.5 },
@@ -95,20 +83,9 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
       meanline: { visible: false },
       spanmode: 'hard',
       showlegend: false,
-      hovertemplate: `<b>${team}</b><br>%{x:.3f}s<extra></extra>`,
+      hovertemplate: `<b>${team}</b><br>%{x:.3f}s<br>%{text}<extra></extra>`,
     }
   })
-
-  // Legend traces for rounds (invisible scatter just to get the legend entries)
-  const legendTraces = allRounds.map(r => ({
-    type: 'scatter',
-    mode: 'markers',
-    x: [null],
-    y: [null],
-    name: roundLabels?.[r] ?? `R${r}`,
-    marker: { color: roundColorMap[r], size: 8, symbol: 'circle' },
-    showlegend: true,
-  }))
 
   const chartHeight = Math.max(220, entries.length * (isMobile ? 44 : 54))
 
@@ -116,7 +93,7 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
     paper_bgcolor: THEME.bg,
     plot_bgcolor: THEME.bg,
     font: { family: 'monospace', color: THEME.text, size: isMobile ? 10 : 11 },
-    margin: { t: 10, r: 20, b: 50, l: isMobile ? 100 : 130 },
+    margin: { t: 10, r: 20, b: 45, l: isMobile ? 100 : 130 },
     xaxis: {
       title: { text: 'Stop duration (s)', font: { size: isMobile ? 10 : 11 } },
       gridcolor: THEME.gridColor,
@@ -126,14 +103,7 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
       tickfont: { size: isMobile ? 9 : 10 },
       gridcolor: THEME.gridColor,
     },
-    legend: {
-      orientation: 'h',
-      x: 0,
-      y: -0.18,
-      font: { size: isMobile ? 9 : 10 },
-      bgcolor: 'transparent',
-      title: { text: 'Race  ', font: { size: isMobile ? 9 : 10, color: THEME.muted } },
-    },
+    showlegend: false,
     hovermode: 'closest',
     violingap: 0.15,
     violingroupgap: 0.1,
@@ -141,10 +111,10 @@ export default function PitStopViolinChart({ pitStopsByTeam, constructorColour, 
 
   return (
     <Plot
-      data={[...traces, ...legendTraces]}
+      data={traces}
       layout={layout}
       config={{ responsive: true, displayModeBar: false }}
-      style={{ width: '100%', height: chartHeight + (isMobile ? 40 : 50) }}
+      style={{ width: '100%', height: chartHeight }}
     />
   )
 }
